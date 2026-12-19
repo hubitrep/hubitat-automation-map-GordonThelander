@@ -26181,13 +26181,24 @@ function amScope(d, seeds) {
     if (seedSet[amGet(e, 'fromId')] || seedSet[amGet(e, 'toId')]) { keep[amGet(e, 'fromId')] = true; keep[amGet(e, 'toId')] = true; }
   });
   (amGet(d, 'localVariables') || []).forEach(function (lv) { if (seedSet[amGet(lv, 'ownerAppId')]) keep[amGet(lv, 'identity')] = true; });
+  // Who else drives what the seeds drive: the other apps with an action edge to a device a
+  // seed commands, with those edges, but not their rule flows or other edges.
+  const commanded = {};
+  const co = {};
+  (amGet(d, 'edges') || []).forEach(function (e) {
+    if (amGet(e, 'relationship') === 'action' && seedSet[amGet(e, 'fromId')]) commanded[amGet(e, 'toId')] = true;
+  });
+  (amGet(d, 'edges') || []).forEach(function (e) {
+    if (amGet(e, 'relationship') === 'action' && commanded[amGet(e, 'toId')] === true && keep[amGet(e, 'fromId')] !== true) co[amGet(e, 'fromId')] = true;
+  });
   const skip = ['devices', 'apps', 'externalSystems', 'hubVariables', 'localVariables', 'edges', 'ruleFlows', 'insights', 'summary', 'migrationRatings'];
   const out = {};
   Object.keys(d).forEach(function (k) { if (skip.indexOf(k) < 0) out[k] = d[k]; });
   out.scope = {
     seeds: seeds.slice().sort(),
     rule: 'the seeds, their parent and child apps, every node one edge away, ' +
-      'Local Variables the seeds own, and the edges among them; rule flows ' +
+      'Local Variables the seeds own, and the edges among them; the other ' +
+      'apps commanding a device a seed commands, with those action edges; rule flows ' +
       'for every kept app; the records of devices, apps and Local Variables ' +
       'those rule flows name, without their own edges; insights that name a ' +
       'kept id. A subset of the hub: counts and absences say nothing about ' +
@@ -26195,7 +26206,7 @@ function amScope(d, seeds) {
   };
   // Records a kept rule flow names, so its ids come with names. Edges and insights
   // still follow keep alone.
-  const named = Object.assign({}, keep);
+  const named = Object.assign({}, keep, co);
   (amGet(d, 'ruleFlows') || []).forEach(function (f) {
     if (keep[amGet(f, 'appId')] !== true) return;
     (amGet(f, 'steps') || []).forEach(function (st) {
@@ -26212,7 +26223,10 @@ function amScope(d, seeds) {
   [['devices', 'id'], ['apps', 'id'], ['externalSystems', 'id'], ['hubVariables', 'id'], ['localVariables', 'identity']].forEach(function (p) {
     out[p[0]] = (amGet(d, p[0]) || []).filter(function (r) { return named[amGet(r, p[1])] === true; });
   });
-  out.edges = (amGet(d, 'edges') || []).filter(function (e) { return keep[amGet(e, 'fromId')] === true && keep[amGet(e, 'toId')] === true; });
+  out.edges = (amGet(d, 'edges') || []).filter(function (e) {
+    return (keep[amGet(e, 'fromId')] === true && keep[amGet(e, 'toId')] === true) ||
+      (amGet(e, 'relationship') === 'action' && co[amGet(e, 'fromId')] === true && commanded[amGet(e, 'toId')] === true);
+  });
   out.ruleFlows = (amGet(d, 'ruleFlows') || []).filter(function (f) { return keep[amGet(f, 'appId')] === true; });
   out.migrationRatings = (amGet(d, 'migrationRatings') || []).filter(function (r) { return keep[amGet(r, 'id')] === true; });
   const mentions = function (v) {
