@@ -18974,6 +18974,7 @@ if (typeof window.vis === 'undefined') {
     <div class="toolRailRow"><button id="insightsBtn" type="button">Insights</button><button id="extBtn" type="button">External Systems</button></div>
     <div class="toolRailRow"><button id="pivotBtn" type="button">Pivot Tables</button><button id="iconsBtn" type="button">Device Icons</button></div>
     <div class="toolRailRow"><button id="roomPlanBtn" type="button" title="Arrange rooms and drag devices between them, then apply the batch">Room Manager</button><button id="exportBtn" type="button" title="Download the whole map as JSON, for an AI or other tool to read">AI Friendly Export</button></div>
+    <div class="toolRailRow"><button id="exportCompactBtn" type="button" title="Download the whole map as compact Markdown for an AI chat: insights first, tables, rule text; a preamble file holds the fixed guidance">AI export (compact)</button><button id="exportViewBtn" type="button" title="Download the focused app, device or variable and everything one edge away, as compact Markdown for an AI chat">Export this view for AI</button></div>
     <button id="migrationReportBtn" type="button" title="Rate every webCoRE piston for Rule Machine and Visual Rule Builder">webCoRE Migration Assessment</button>
     <button id="rmCoverageBtn" type="button" title="Check every Rule Machine rule on this hub against what the HAI rule engine can do">HAI RM5 Coverage</button>
     <button id="releaseActivityBtn" type="button" title="Preview Hubitat release activity from Community Utilities">Hubitat Release Activity</button>
@@ -25688,6 +25689,665 @@ function exportFilenameTimestamp(date) {
     pad(date.getHours()) + '-' + pad(date.getMinutes()) + '-' + pad(date.getSeconds());
 }
 
+// ${''} <- splits the Groovy GString segment here; see the note at fetchMigrationRatings().
+// ---- AI export (compact): the "LLM edition" of the AI friendly export -------------
+// Same facts as exportJSON()'s file, laid out for a model to read: insights first,
+// records as tables, edges grouped by source, rule flows as rule text, and the fixed
+// guidance text (schema prose, vocabulary, insight guidance, recommended behaviour,
+// limitations) in a separate preamble file, the same for every hub on one version.
+// Written without a backslash or a dollar sign anywhere: this script lives in a
+// Groovy GString (see check_template.sh), so newlines come from AM_NL.
+const AM_NL = String.fromCharCode(10);
+const AM_BS = String.fromCharCode(92);
+const AM_PREAMBLE_KEYS = ['about', 'privacyNote', 'schema', 'rmConstructVocabulary', 'limitations',
+  'recommendedAiBehaviour', 'insightGuidance'];
+const AM_DYNAMIC_LIMITATION = 'Could not reach the hub for ';
+const AM_HEAD_ORDER = ['generatedAt', 'generatedBy', 'exportSchemaVersion', 'rmConstructVocabularyVersion',
+  'graphSchemaVersion', 'summary', 'scan', 'insights'];
+const AM_TABLE_ORDER = ['devices', 'apps', 'externalSystems', 'hubVariables', 'localVariables', 'edges'];
+const AM_NAME_FOR_ID = { fromName: 'fromId', toName: 'toId', ownerAppName: 'ownerAppId', appName: 'appId' };
+const AM_STEP_DEFAULTS = { cond: '', ctrl: null, constructs: [], references: [], ruleTargets: [], selfTarget: false };
+const AM_CTRL_WORD = { 'if': 'IF', 'elseif': 'ELSE IF', 'else': 'ELSE', 'endif': 'END IF' };
+const AM_KIND_WORD = { trigger: 'TRIGGER', required: 'REQUIRED', action: 'DO' };
+const AM_EDGE_CORE = ['fromId', 'fromName', 'toId', 'toName', 'relationship'];
+
+function amHas(o, k) { return o !== null && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k); }
+function amGet(o, k) { return amHas(o, k) && o[k] !== undefined ? o[k] : null; }
+function amIsObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+function amIsWs(c) { return c.trim() === ''; }
+function amEq(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!amEq(a[i], b[i])) return false;
+    return true;
+  }
+  const ka = Object.keys(a), kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every(function (k) { return amHas(b, k) && amEq(a[k], b[k]); });
+}
+function amJson(v) { return JSON.stringify(v); }
+function amCodepoints(s) { return Array.from(s); }
+
+function amIsNum(s) {
+  // -?digits(.digits)?([eE][+-]?digits)? matching the whole string
+  let i = 0;
+  const n = s.length;
+  const digits = function () { const st = i; while (i < n && s[i] >= '0' && s[i] <= '9') i++; return i > st; };
+  if (s[i] === '-') i++;
+  if (!digits()) return false;
+  if (s[i] === '.') { i++; if (!digits()) return false; }
+  if (s[i] === 'e' || s[i] === 'E') { i++; if (s[i] === '+' || s[i] === '-') i++; if (!digits()) return false; }
+  return i === n;
+}
+function amIsKeyword(s) { return s === 'true' || s === 'false' || s === 'null'; }
+function amKeyChar(c, first) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c === '_') return true;
+  return !first && ((c >= '0' && c <= '9') || c === '.' || c === ':' || c === '-');
+}
+function amIsKey(s) {
+  if (!s || !amKeyChar(s[0], true) || s[s.length - 1] === ':') return false;
+  for (let i = 1; i < s.length; i++) if (!amKeyChar(s[i], false)) return false;
+  return true;
+}
+// Would this line read as "key: value" / "key:"?
+function amLooksLikeKey(s) {
+  for (let i = 1; i < s.length; i++) {
+    if (s[i] === ':' && (i + 1 === s.length || s[i + 1] === ' ') && amIsKey(s.slice(0, i))) return true;
+    if (!amKeyChar(s[i], false)) return false;
+  }
+  return false;
+}
+// "name (id)" with an id free of parentheses and whitespace
+function amLooksLikeRef(s) {
+  if (s.length < 4 || s[s.length - 1] !== ')') return false;
+  const j = s.lastIndexOf('(');
+  if (j < 1 || s[j - 1] !== ' ') return false;
+  const inner = s.slice(j + 1, s.length - 1);
+  if (!inner) return false;
+  for (const c of inner) if (c === '(' || c === ')' || amIsWs(c)) return false;
+  return true;
+}
+function amRawSafe(s, extra) {
+  if (!s || s !== s.trim() || s.indexOf(AM_NL) >= 0 || '[{"-#'.indexOf(s[0]) >= 0) return false;
+  if (amIsKeyword(s) || amIsNum(s) || s.indexOf(': ') >= 0 || s[s.length - 1] === ':' || amLooksLikeRef(s)) return false;
+  for (const c of (extra || '')) if (s.indexOf(c) >= 0) return false;
+  return true;
+}
+function amEncScalar(v, extra) {
+  if (typeof v === 'string' && amRawSafe(v, extra)) return v;
+  return amJson(v);
+}
+function amRefNameOk(n) {
+  return n !== '' && n === n.trim() && n.indexOf(AM_NL) < 0 && '[{"-#'.indexOf(n[0]) < 0 &&
+    !amLooksLikeKey(n) && n[n.length - 1] !== ':';
+}
+function amIsRef(v) {
+  if (!amIsObj(v)) return false;
+  const ks = Object.keys(v);
+  if (ks.length !== 2 || !amHas(v, 'id') || !amHas(v, 'name')) return false;
+  if (typeof v.id !== 'string' || typeof v.name !== 'string' || !v.id) return false;
+  for (const c of v.id) if (c === '(' || c === ')' || amIsWs(c)) return false;
+  return amRefNameOk(v.name);
+}
+function amAllScalar(v) {
+  return Array.isArray(v) && v.every(function (x) { return x === null || typeof x !== 'object'; });
+}
+function amInline(x) {
+  if (amIsRef(x)) return x.name + ' (' + x.id + ')';
+  if (x !== null && typeof x === 'object') return amJson(x);
+  return amEncScalar(x);
+}
+function amNonEmpty(x) { return Array.isArray(x) ? x.length > 0 : amIsObj(x) ? Object.keys(x).length > 0 : !!x; }
+
+// A small YAML-like layout: key: scalar | key: (block, indented 2) | - item
+function amBlock(v, indent) {
+  indent = indent || 0;
+  const pad = ' '.repeat(indent);
+  const lines = [];
+  if (amIsObj(v)) {
+    const ks = Object.keys(v);
+    if (!ks.length) return [pad + '{}'];
+    if (!ks.every(amIsKey)) return [pad + amJson(v)];
+    ks.forEach(function (k) {
+      const x = v[k];
+      if (x === null || x === undefined) return;
+      if (x !== null && typeof x === 'object' && amNonEmpty(x) && !amAllScalar(x) && !amIsRef(x)) {
+        lines.push(pad + k + ':');
+        amBlock(x, indent + 2).forEach(function (l) { lines.push(l); });
+      } else {
+        lines.push(pad + k + ': ' + amInline(x));
+      }
+    });
+    return lines;
+  }
+  if (Array.isArray(v)) {
+    if (!v.length || amAllScalar(v)) return [pad + amInline(v)];
+    v.forEach(function (x) {
+      if (amIsObj(x) && Object.keys(x).length && !amIsRef(x) && Object.keys(x).every(amIsKey)) {
+        const sub = amBlock(x, indent + 2);
+        lines.push(pad + '- ' + sub[0].replace(/^ +/, ''));
+        sub.slice(1).forEach(function (l) { lines.push(l); });
+      } else if (Array.isArray(x) && x.length && !amAllScalar(x)) {
+        lines.push(pad + '-');
+        amBlock(x, indent + 2).forEach(function (l) { lines.push(l); });
+      } else {
+        lines.push(pad + '- ' + amInline(x));
+      }
+    });
+    return lines;
+  }
+  return [pad + amInline(v)];
+}
+
+function amNameIndex(d) {
+  const idx = {};
+  [['devices', 'id'], ['apps', 'id'], ['externalSystems', 'id'], ['hubVariables', 'id'], ['localVariables', 'identity']]
+    .forEach(function (p) {
+      (amGet(d, p[0]) || []).forEach(function (r) {
+        if (amIsObj(r) && amGet(r, p[1]) !== null && !amHas(idx, r[p[1]])) idx[r[p[1]]] = amGet(r, 'name');
+      });
+    });
+  return idx;
+}
+
+function amEsc(s) { return s.split(AM_BS).join(AM_BS + AM_BS).split('|').join(AM_BS + '|'); }
+function amCellSafe(s) {
+  return !!s && s === s.trim() && s.indexOf(AM_NL) < 0 && '[{"'.indexOf(s[0]) < 0 &&
+    !amIsKeyword(s) && !amIsNum(s) && s !== '-';
+}
+function amShort(name, width) {
+  let out = '', ws = false;
+  for (const c of name) {
+    if (amIsWs(c)) { if (!ws) out += ' '; ws = true; } else { out += c; ws = false; }
+  }
+  name = out.split(' | ').join(' / ').split('|').join('/').trim();
+  const cps = amCodepoints(name);
+  if (width && cps.length > width) name = cps.slice(0, width - 1).join('').trimEnd() + '…';
+  if (amRawSafe(name)) return name;
+  if (name && '[{"-#'.indexOf(name[0]) >= 0) name = name.slice(1);
+  return name || '~';
+}
+
+function amTable(recs, idx, nameWidth) {
+  const cols = [];
+  for (const r of recs) {
+    if (!amIsObj(r)) return null;
+    Object.keys(r).forEach(function (k) {
+      if (cols.indexOf(k) < 0 && recs.some(function (x) { return amIsObj(x) && amGet(x, k) !== null; })) cols.push(k);
+    });
+  }
+  if (!cols.length) return null;
+  const listcol = cols.filter(function (k) {
+    return recs.every(function (r) { return Array.isArray(amGet(r, k)) || amGet(r, k) === null; }) &&
+      recs.some(function (r) { return Array.isArray(amGet(r, k)); });
+  });
+  const derived = cols.filter(function (k) { return amHas(AM_NAME_FOR_ID, k) && cols.indexOf(AM_NAME_FOR_ID[k]) >= 0; });
+  derived.forEach(function (k) {
+    cols.splice(cols.indexOf(k), 1);
+    cols.splice(cols.indexOf(AM_NAME_FOR_ID[k]) + 1, 0, k);
+  });
+  const blankNull = listcol.filter(function (k) {
+    let nulls = 0, empties = 0;
+    recs.forEach(function (r) { const v = amGet(r, k); if (v === null) nulls++; else if (Array.isArray(v) && !v.length) empties++; });
+    return nulls >= empties;
+  });
+  const head = cols.map(function (k) {
+    return k + (blankNull.indexOf(k) >= 0 ? '[]?' : listcol.indexOf(k) >= 0 ? '[]' : '') + (derived.indexOf(k) >= 0 ? '~' : '');
+  });
+  const lines = ['| ' + head.join(' | ') + ' |', '|' + '---|'.repeat(cols.length)];
+  recs.forEach(function (r) {
+    const cells = cols.map(function (k) {
+      const v = amGet(r, k);
+      let cell;
+      if (derived.indexOf(k) >= 0) {
+        const t = amGet(idx, amGet(r, AM_NAME_FOR_ID[k]));
+        if (v === null) cell = t !== null ? '-' : '';
+        else if (v === t) cell = amShort(v, nameWidth);
+        else cell = amJson(v);
+      } else if (listcol.indexOf(k) >= 0 && v === null) {
+        cell = blankNull.indexOf(k) >= 0 ? '' : 'null';
+      } else if (listcol.indexOf(k) >= 0 && Array.isArray(v) && !v.length) {
+        cell = blankNull.indexOf(k) >= 0 ? '[]' : '';
+      } else if (v === null) {
+        cell = '';
+      } else if (listcol.indexOf(k) >= 0 && v.length && v.every(function (x) { return typeof x === 'string' && amRawSafe(x, ';|'); })) {
+        cell = v.join('; ');
+      } else if (typeof v === 'string') {
+        cell = amCellSafe(v) ? v : amJson(v);
+      } else {
+        cell = (typeof v === 'object') ? amJson(v) : amEncScalar(v);
+      }
+      return amEsc(cell);
+    });
+    lines.push('| ' + cells.join(' | ') + ' |');
+  });
+  return lines;
+}
+
+function amStepShapes(flows) {
+  const seen = {}, order = [];
+  flows.forEach(function (f) {
+    (amGet(f, 'steps') || []).forEach(function (s) {
+      const key = amJson([amGet(f, 'engine'), amGet(s, 'kind')]);
+      const sig = Object.keys(s).filter(function (k) { return k !== 'kind' && k !== 'label'; }).sort();
+      if (!amHas(seen, key)) { seen[key] = { sigs: {}, order: [] }; order.push(key); }
+      const sk = amJson(sig);
+      if (!amHas(seen[key].sigs, sk)) { seen[key].sigs[sk] = 0; seen[key].order.push(sk); }
+      seen[key].sigs[sk]++;
+    });
+  });
+  const out = {};
+  order.forEach(function (key) {
+    let best = null;
+    seen[key].order.forEach(function (sk) { if (best === null || seen[key].sigs[sk] > seen[key].sigs[best]) best = sk; });
+    out[key] = JSON.parse(best);
+  });
+  return { shapes: out, order: order };
+}
+
+function amAttrJson(v) { return amJson(v).split('|').join(AM_BS + 'u007c'); }
+function amAttrVal(k, v) {
+  if ((k === 'c' || k === 'refs' || k === 'rt' || k === 'keys') && typeof v === 'string') return v;
+  if ((k === 'c' || k === 'keys') && Array.isArray(v) && v.length &&
+      v.every(function (x) { return typeof x === 'string' && amRawSafe(x, ',|='); })) return v.join(',');
+  if (typeof v === 'string' && amRawSafe(v, ',|=')) return v;
+  return amAttrJson(v);
+}
+function amTextOk(t) {
+  return typeof t === 'string' && t === t.trim() && t.indexOf(AM_NL) < 0 && t.indexOf(' | ') < 0 &&
+    t !== '…' && !t.endsWith(' |') && !t.startsWith('| ');
+}
+function amRefsShort(refs, idx) {
+  if (Array.isArray(refs) && refs.length && refs.every(function (r) {
+    return amIsObj(r) && Object.keys(r).length === 3 && amHas(r, 'type') && amHas(r, 'id') && amHas(r, 'name') &&
+      (r.type === 'device' || r.type === 'app') && typeof r.id === 'string' && amGet(idx, r.id) === r.name &&
+      ((r.type === 'device') === r.id.startsWith('d')) && amRawSafe(r.id, ',|=');
+  })) return refs.map(function (r) { return r.id; }).join(',');
+  return null;
+}
+function amTargetsShort(rt, idx) {
+  if (Array.isArray(rt) && rt.length && rt.every(function (r) {
+    return amIsObj(r) && Object.keys(r).length === 2 && amHas(r, 'id') && amHas(r, 'name') &&
+      typeof r.id === 'string' && amGet(idx, r.id) === r.name && amRawSafe(r.id, ',|=');
+  })) return rt.map(function (r) { return r.id; }).join(',');
+  return null;
+}
+function amSameKeys(a, b) {
+  return a.length === b.length && a.every(function (k) { return b.indexOf(k) >= 0; });
+}
+
+function amFlowLines(f, d, idx, shapes) {
+  const apps = {};
+  (amGet(d, 'apps') || []).forEach(function (a) { apps[amGet(a, 'id')] = a; });
+  const toplv = {};
+  (amGet(d, 'localVariables') || []).forEach(function (x) { toplv[amGet(x, 'identity')] = x; });
+  const name = amGet(f, 'appName');
+  const bare = typeof name === 'string' && name && name === name.trim() && name.indexOf(AM_NL) < 0 &&
+    name.indexOf(' · ') < 0 && !name.startsWith('"');
+  const lines = ['### ' + (bare ? name : amJson(name)) + ' (' + amGet(f, 'appId') + ') · ' + amGet(f, 'engine')];
+  const app = apps[amGet(f, 'appId')] || {};
+  Object.keys(f).forEach(function (k) {
+    const v = f[k];
+    if (k === 'appId' || k === 'appName' || k === 'engine' || k === 'steps' || v === null || v === undefined) return;
+    if (k === 'rmConstructs' && amEq(v, amGet(app, 'rmConstructs'))) return;
+    if (k === 'localVariables' && Array.isArray(v) && v.length && v.every(function (x) {
+      return amIsObj(x) && amSameKeys(Object.keys(x), ['identity', 'name', 'variableType']) && amHas(toplv, x.identity) &&
+        Object.keys(x).every(function (kk) { return amEq(amGet(toplv[x.identity], kk), x[kk]); }) &&
+        amRawSafe(x.identity, ';');
+    })) {
+      lines.push('localVariables: ' + v.map(function (x) { return x.identity; }).join('; '));
+      return;
+    }
+    if (Array.isArray(v) && !v.length && ['localVariables', 'variableReferences', 'nonResolvedVariableReferences'].indexOf(k) >= 0) return;
+    if (Array.isArray(v) && v.every(amIsObj)) {
+      lines.push(k + ':');
+      v.forEach(function (x) { lines.push('- ' + amJson(x)); });
+    } else {
+      lines.push(k + ': ' + amInline(v));
+    }
+  });
+  if (!amHas(f, 'rmConstructs') && amGet(app, 'rmConstructs') !== null) lines.push('rmConstructs: null');
+  ['localVariables', 'variableReferences', 'nonResolvedVariableReferences'].forEach(function (lk) {
+    if (!amHas(f, lk)) lines.push(lk + ': null');
+  });
+  let depth = 0;
+  (amGet(f, 'steps') || []).forEach(function (s) {
+    const kind = amGet(s, 'kind'), ctrl = amGet(s, 'ctrl');
+    const shape = shapes[amJson([amGet(f, 'engine'), kind])] || [];
+    const attrs = [];
+    let word, text;
+    if (typeof ctrl === 'string' && amHas(AM_CTRL_WORD, ctrl)) {
+      word = AM_CTRL_WORD[ctrl];
+      text = (ctrl === 'if' || ctrl === 'elseif') ? (amHas(s, 'cond') ? s.cond : '') : '';
+      if (amGet(s, 'label') !== word) attrs.push(['label', amGet(s, 'label')]);
+      if (kind !== 'action') attrs.push(['kind', kind]);
+      if (ctrl === 'else' || ctrl === 'elseif' || ctrl === 'endif') depth = Math.max(0, depth - 1);
+    } else {
+      word = amHas(AM_KIND_WORD, kind) ? AM_KIND_WORD[kind] : 'STEP';
+      text = amHas(s, 'label') ? s.label : '';
+      if (word === 'STEP') attrs.push(['kind', kind]);
+    }
+    const keys = Object.keys(s).filter(function (k) { return k !== 'kind' && k !== 'label'; }).sort();
+    if (!amSameKeys(keys, shape)) attrs.push(['keys', keys]);
+    const isCtrl = typeof ctrl === 'string' && amHas(AM_CTRL_WORD, ctrl);
+    keys.forEach(function (k) {
+      const v = s[k];
+      if (k === 'ctrl' && isCtrl) return;
+      if (k === 'cond' && (ctrl === 'if' || ctrl === 'elseif')) return;
+      if (amHas(AM_STEP_DEFAULTS, k) && amEq(v, AM_STEP_DEFAULTS[k])) return;
+      if (v === null && !amHas(AM_STEP_DEFAULTS, k)) return;
+      if (k === 'references' && amRefsShort(v, idx)) attrs.push(['refs', amRefsShort(v, idx)]);
+      else if (k === 'ruleTargets' && amTargetsShort(v, idx)) attrs.push(['rt', amTargetsShort(v, idx)]);
+      else if (k === 'selfTarget' && v === true) attrs.push(['self', null]);
+      else if (k === 'constructs') attrs.push(['c', v]);
+      else attrs.push([k, v]);
+    });
+    if (!amTextOk(text)) { attrs.push(['text', text]); text = '…'; }
+    const tail = attrs.map(function (a) {
+      return (a[1] === null && a[0] === 'self') ? ' | self' : ' | ' + a[0] + '=' + amAttrVal(a[0], a[1]);
+    }).join('');
+    const sep = text ? ' ' : '';
+    lines.push('  '.repeat(depth) + word + sep + (text || '') + ((ctrl === 'if' || ctrl === 'elseif') ? ' THEN' : '') + tail);
+    if (ctrl === 'if' || ctrl === 'elseif' || ctrl === 'else') depth++;
+  });
+  return lines;
+}
+
+function amTok(s) {
+  if (typeof s === 'string' && s && s.indexOf(' ') < 0 && amRawSafe(s, '|')) return s;
+  return amAttrJson(s);
+}
+
+function amEdgeLines(edges, idx, nameWidth) {
+  const lines = [];
+  let cur = {};
+  edges.forEach(function (e) {
+    const f = amGet(e, 'fromId');
+    if (f !== cur) {
+      cur = f;
+      const fn = amGet(idx, f);
+      lines.push(('- ' + amTok(f) + ' ' + (fn ? amShort(fn, 0) : '')).trimEnd());
+    }
+    const to = amGet(e, 'toId');
+    const tn = amGet(idx, to);
+    const short = tn ? amShort(tn, nameWidth).split(' | ').join(' / ') : '';
+    const attrs = [];
+    [['fromName', 'fromId'], ['toName', 'toId']].forEach(function (p) {
+      if (amGet(e, p[0]) !== amGet(idx, amGet(e, p[1]))) attrs.push([p[0], amGet(e, p[0])]);
+    });
+    const rel = amGet(e, 'relationship');
+    if (!(typeof rel === 'string' && amTok(rel) === rel)) attrs.push(['relationship', rel]);
+    Object.keys(e).forEach(function (k) {
+      if (AM_EDGE_CORE.indexOf(k) >= 0 || e[k] === null || e[k] === undefined) return;
+      attrs.push([k, e[k]]);
+    });
+    const relOut = attrs.some(function (a) { return a[0] === 'relationship'; }) ? '~' : rel;
+    const tail = attrs.map(function (a) { return a[1] === true ? ' | ' + a[0] : ' | ' + a[0] + '=' + amAttrVal(a[0], a[1]); }).join('');
+    lines.push('  ' + relOut + ' ' + amTok(to) + (short ? ' ' + short : '') + tail);
+  });
+  return lines;
+}
+
+const AM_READ_ME = 'How to read this file: each `##` section is one part of the export, named as in the JSON ' +
+  'export and described in the preamble' + "'" + 's schema. Tables give each field name once, in the ' +
+  'header. A blank cell is null. `a; b` in a column marked [] is a list; there a blank cell is [] (marked []?: null). A column marked ~ ' +
+  'is the name of the id beside it, shortened; the full name is in the devices/apps tables. ' +
+  '`name (id)` is a reference. Edges are grouped by source: `- fromId name` starts a group, ' +
+  'then one line per edge: relationship, toId, the target' + "'" + 's name (shortened), and after ` | ` ' +
+  'the edge' + "'" + 's other fields (a bare field name means true). In rule flows, each line is one step: TRIGGER, REQUIRED ' +
+  '(required expression), DO (action), IF/ELSE/END IF (indentation shows nesting); after ' +
+  '` | `, refs= lists the device/app ids the step names, c= its Rule Machine construct ' +
+  'tokens, rt= the rules it targets, and self marks a step acting on its own rule. Every id ' +
+  'is unique; names are not, so join on ids.';
+
+function amSplitPreamble(d) {
+  const pre = {}, data = {};
+  Object.keys(d).forEach(function (k) { if (AM_PREAMBLE_KEYS.indexOf(k) >= 0) pre[k] = d[k]; else data[k] = d[k]; });
+  if (Array.isArray(pre.limitations)) {
+    const dyn = pre.limitations.filter(function (x) { return typeof x === 'string' && x.startsWith(AM_DYNAMIC_LIMITATION); });
+    pre.limitations = pre.limitations.filter(function (x) { return dyn.indexOf(x) < 0; });
+    if (dyn.length) data.exportProblems = dyn;
+  }
+  return [pre, data];
+}
+
+// Returns {body, preamble, sections: [[key, text]]}: the data file, the fixed-text
+// file, and the data file cut at its section boundaries (used to split into parts).
+function amLlmExport(d, nameWidth, title) {
+  if (nameWidth === undefined || nameWidth === null) nameWidth = 24;
+  const split = amSplitPreamble(d), pre = split[0], data = split[1];
+  const idx = amNameIndex(d);
+  const sections = [];
+  sections.push(['_intro', ['# ' + (title || 'Automation Map export') + ' (LLM edition)', '',
+    'Read the preamble file first: it explains every field and how to weigh the findings.',
+    '', AM_READ_ME, ''].join(AM_NL)]);
+  const head = AM_HEAD_ORDER.filter(function (k) { return amHas(data, k) && (data[k] === null || typeof data[k] !== 'object'); });
+  if (head.length) {
+    sections.push(['_header', ['## header'].concat(head.map(function (k) { return k + ': ' + amInline(data[k]); })).join(AM_NL) + AM_NL]);
+  }
+  let order = AM_HEAD_ORDER.filter(function (k) { return amHas(data, k) && head.indexOf(k) < 0; });
+  if (amHas(data, 'exportProblems')) order.push('exportProblems');
+  order = order.concat(AM_TABLE_ORDER.filter(function (k) { return amHas(data, k); }));
+  if (amHas(data, 'ruleFlows')) order.push('ruleFlows');
+  Object.keys(data).forEach(function (k) { if (order.indexOf(k) < 0 && head.indexOf(k) < 0) order.push(k); });
+  order.forEach(function (k) {
+    const v = data[k];
+    if (k === 'ruleFlows' && Array.isArray(v) && v.every(amIsObj)) {
+      const sh = amStepShapes(v);
+      const legend = {};
+      sh.order.forEach(function (key) { const p = JSON.parse(key); legend[p[0] + '/' + p[1]] = sh.shapes[key]; });
+      let lines = ['## ruleFlows (' + v.length + ' decoded rules)',
+        'Fields each step has, by engine/kind. A field not written on a step has its default: ' +
+        'cond "", ctrl null, lists [], selfTarget false.',
+        'stepFields: ' + amJson(legend), ''];
+      v.forEach(function (f) { lines = lines.concat(amFlowLines(f, d, idx, sh.shapes), ['']); });
+      sections.push([k, lines.join(AM_NL)]);
+      return;
+    }
+    if (k === 'edges' && Array.isArray(v) && v.length && v.every(amIsObj)) {
+      sections.push([k, ['## edges (' + v.length + ', grouped by source)'].concat(amEdgeLines(v, idx, nameWidth)).join(AM_NL) + AM_NL]);
+      return;
+    }
+    const tbl = (Array.isArray(v) && v.length && v.every(amIsObj)) ? amTable(v, idx, nameWidth) : null;
+    if (tbl) sections.push([k, ['## ' + k + ' (' + v.length + ')'].concat(tbl).join(AM_NL) + AM_NL]);
+    else sections.push([k, ['## ' + k].concat(v !== null && v !== undefined ? amBlock(v) : ['null']).join(AM_NL) + AM_NL]);
+  });
+  let preLines = ['# Automation Map export: preamble', '',
+    'Fixed text: the same for every hub on this app version. Read it before the data file.', ''];
+  AM_PREAMBLE_KEYS.forEach(function (k) { if (amHas(pre, k)) preLines = preLines.concat(['## ' + k], amBlock(pre[k]), ['']); });
+  return {
+    body: sections.map(function (s) { return s[1]; }).join(AM_NL),
+    preamble: preLines.join(AM_NL),
+    sections: sections
+  };
+}
+
+// The focused node(s), everything one edge away, and the edges among what is kept.
+function amScope(d, seeds) {
+  const seedSet = {};
+  seeds.forEach(function (s) { seedSet[s] = true; });
+  const apps = {};
+  (amGet(d, 'apps') || []).forEach(function (a) { apps[a.id] = a; });
+  const keep = Object.assign({}, seedSet);
+  seeds.forEach(function (s) {
+    const a = apps[s] || {};
+    if (amGet(a, 'parentId')) keep[a.parentId] = true;
+    (amGet(a, 'childIds') || []).forEach(function (c) { keep[c] = true; });
+  });
+  (amGet(d, 'edges') || []).forEach(function (e) {
+    if (seedSet[amGet(e, 'fromId')] || seedSet[amGet(e, 'toId')]) { keep[amGet(e, 'fromId')] = true; keep[amGet(e, 'toId')] = true; }
+  });
+  (amGet(d, 'localVariables') || []).forEach(function (lv) { if (seedSet[amGet(lv, 'ownerAppId')]) keep[amGet(lv, 'identity')] = true; });
+  const skip = ['devices', 'apps', 'externalSystems', 'hubVariables', 'localVariables', 'edges', 'ruleFlows', 'insights', 'summary', 'migrationRatings'];
+  const out = {};
+  Object.keys(d).forEach(function (k) { if (skip.indexOf(k) < 0) out[k] = d[k]; });
+  out.scope = {
+    seedApps: seeds.slice().sort(),
+    rule: 'the seed apps, their parent and child apps, every node one edge away, ' +
+      'Local Variables the seeds own, and the edges among them; rule flows ' +
+      'for every kept app; insights that name a kept id. A subset of the ' +
+      'hub: counts and absences say nothing about the rest of it.'
+  };
+  [['devices', 'id'], ['apps', 'id'], ['externalSystems', 'id'], ['hubVariables', 'id'], ['localVariables', 'identity']].forEach(function (p) {
+    out[p[0]] = (amGet(d, p[0]) || []).filter(function (r) { return keep[amGet(r, p[1])] === true; });
+  });
+  out.edges = (amGet(d, 'edges') || []).filter(function (e) { return keep[amGet(e, 'fromId')] === true && keep[amGet(e, 'toId')] === true; });
+  out.ruleFlows = (amGet(d, 'ruleFlows') || []).filter(function (f) { return keep[amGet(f, 'appId')] === true; });
+  out.migrationRatings = (amGet(d, 'migrationRatings') || []).filter(function (r) { return keep[amGet(r, 'id')] === true; });
+  const mentions = function (v) {
+    if (amIsObj(v)) {
+      return keep[amGet(v, 'id')] === true || keep[amGet(v, 'identity')] === true ||
+        Object.keys(v).some(function (k) { return mentions(v[k]); });
+    }
+    if (Array.isArray(v)) return v.some(mentions);
+    return false;
+  };
+  const ins = {};
+  Object.keys(amGet(d, 'insights') || {}).forEach(function (k) {
+    const v = d.insights[k];
+    if (Array.isArray(v)) ins[k] = v.filter(mentions);
+    else if (amIsObj(v)) {
+      ins[k] = {};
+      Object.keys(v).forEach(function (kk) { ins[k][kk] = Array.isArray(v[kk]) ? v[kk].filter(mentions) : v[kk]; });
+    } else ins[k] = v;
+  });
+  out.insights = ins;
+  return out;
+}
+
+// Cut the data file into parts of at most budget tokens (estimated), each starting with
+// a line naming its part, cutting only between sections or between groups/rows inside one.
+function amSplitParts(sections, budget) {
+  const est = function (s) { return Math.ceil(s.length / 3.5); };
+  const parts = [];
+  let cur = [];
+  let size = 0;
+  const flush = function () { if (cur.length) { parts.push(cur.join(AM_NL)); cur = []; size = 0; } };
+  sections.forEach(function (s) {
+    const text = s[1];
+    if (size + est(text) <= budget) { cur.push(text); size += est(text); return; }
+    flush();
+    if (est(text) <= budget) { cur.push(text); size = est(text); return; }
+    // An oversized section: keep its heading (and table header) with every piece.
+    const lines = text.split(AM_NL);
+    let headLines = [lines[0]];
+    let i = 1;
+    if (lines[1] && lines[1].startsWith('| ')) { headLines = lines.slice(0, 3); i = 3; }
+    else if (s[0] === 'ruleFlows') { headLines = lines.slice(0, 4); i = 4; }
+    const unit = s[0] === 'edges' ? function (l) { return l.startsWith('- '); }
+      : s[0] === 'ruleFlows' ? function (l) { return l.startsWith('### '); } : function () { return true; };
+    let chunk = headLines.slice(), csize = est(headLines.join(AM_NL));
+    for (; i < lines.length; i++) {
+      if (unit(lines[i]) && csize + est(lines[i]) > budget && chunk.length > headLines.length) {
+        parts.push(chunk.join(AM_NL));
+        chunk = headLines.slice();
+        csize = est(headLines.join(AM_NL));
+      }
+      chunk.push(lines[i]);
+      csize += est(lines[i]) + 1;
+    }
+    cur = chunk;
+    size = csize;
+  });
+  flush();
+  return parts;
+}
+
+// Budget for one part of the compact AI export, in tokens. Free-tier chat services
+// truncate long uploads; a part stays under this so each one is read whole. The count
+// is an estimate (characters / 3.5): the browser has no tokenizer.
+const AM_AI_PART_BUDGET = 100000;
+
+function amDownloadText(name, text) {
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+}
+
+// The same fetches and payload as exportJSON(), for the two compact exports.
+function amGatherExportPayload() {
+  const failedFetches = [];
+  return Promise.all([
+    fetch(EXT_URL, { cache: 'no-store', credentials: amFetchCreds(EXT_URL) }).then(function (r) { return amHubJson(r); }).catch(function () { failedFetches.push('externalSystemDeclarations'); return null; }),
+    fetch(ICONS_URL, { cache: 'no-store', credentials: amFetchCreds(ICONS_URL) }).then(function (r) { return amHubJson(r); }).catch(function () { failedFetches.push('deviceIconOverrides'); return null; }),
+    fetchMigrationRatings(null, failedFetches)
+  ]).then(function (results) {
+    return buildExportPayload(results[0], results[1], failedFetches, results[2]);
+  });
+}
+
+function amAiFileBase() {
+  return 'HAM AI Export for ' + exportFilenameHubName(HUB_NAME) + ' on ' + exportFilenameTimestamp(new Date());
+}
+
+function amRunExportButton(btnId, work) {
+  const btn = document.getElementById(btnId);
+  const original = btn.textContent;
+  btn.textContent = 'Exporting...';
+  btn.disabled = true;
+  Promise.resolve().then(work).catch(function (e) {
+    alert('Export failed: ' + e);
+  }).finally(function () {
+    btn.textContent = original;
+    btn.disabled = false;
+  });
+}
+
+// "AI export (compact)": the LLM edition of the whole map, plus its preamble. Past
+// AM_AI_PART_BUDGET the data file is cut into numbered parts and an index says the order.
+function exportCompactForAi() {
+  amRunExportButton('exportCompactBtn', function () {
+    return amGatherExportPayload().then(function (payload) {
+      const r = amLlmExport(payload, 24);
+      const base = amAiFileBase();
+      const parts = amSplitParts(r.sections, AM_AI_PART_BUDGET);
+      amDownloadText(base + ' - preamble.md', r.preamble);
+      if (parts.length === 1) {
+        amDownloadText(base + '.md', parts[0]);
+        return;
+      }
+      const names = parts.map(function (p, i) { return base + ' - part ' + (i + 1) + ' of ' + parts.length + '.md'; });
+      parts.forEach(function (p, i) {
+        const lead = i === 0 ? '' : '# Automation Map export (LLM edition), part ' + (i + 1) + ' of ' + parts.length +
+          ': continues part ' + i + '.' + AM_NL + AM_NL;
+        amDownloadText(names[i], lead + p);
+      });
+      amDownloadText(base + ' - index.md', ['# Automation Map export (LLM edition): index', '',
+        'This export is in ' + parts.length + ' parts, each under about ' + AM_AI_PART_BUDGET + ' tokens, plus a preamble.',
+        'Give an AI the preamble first, then the parts in this order:', '',
+        '- ' + base + ' - preamble.md'].concat(names.map(function (n) { return '- ' + n; })).join(AM_NL) + AM_NL);
+    });
+  });
+}
+
+// "Export this view for AI": the focused app, device or variable and everything one
+// edge away, with full detail, built from what the page already holds.
+function exportViewForAi() {
+  const focus = currentFocus();
+  if (!focus) {
+    alert('Focus an app, device or variable first (Focus menus or Quick search); this exports that item and its neighbours.');
+    return;
+  }
+  amRunExportButton('exportViewBtn', function () {
+    return amGatherExportPayload().then(function (payload) {
+      const r = amLlmExport(amScope(payload, [focus]), 24, 'Automation Map scoped export');
+      const base = amAiFileBase() + ' - ' + exportFilenameHubName(focusLabel(focus)).slice(0, 60);
+      amDownloadText(base + '.md', r.body);
+      amDownloadText(base + ' - preamble.md', r.preamble);
+    });
+  });
+}
+// ${''} <- splits the Groovy GString segment here; see the note at fetchMigrationRatings().
+
 function exportJSON() {
   const btn = document.getElementById('exportBtn');
   const original = btn.textContent;
@@ -26269,6 +26929,39 @@ function buildExportPayload(ext, icons, failedFetches, migrationRatings) {
       }
     },
     summary: summary,
+    // Before the long arrays: a chat service that truncates an upload drops the
+    // end of the file, and the pre-computed findings are the part worth keeping.
+    insights: {
+      contested: contested,
+      unreferencedDevices: unreferencedDevices,
+      inertApps: inertApps,
+      brokenRuleReferences: brokenRuleReferences,
+      // v2.2.1, additive. inactiveRulesStillCalled/disabledDevicesStillUsed are
+      // genuine silent failures; inactiveRules/unreferencedLocalVariables are
+      // context, almost always deliberate - see this section's limitations.
+      inactiveRulesStillCalled: inactiveRulesStillCalled,
+      rulesFlaggedBroken: rulesFlaggedBroken,
+      disabledDevicesStillUsed: disabledDevicesStillUsed,
+      inactiveRules: inactiveRules,
+      unreferencedLocalVariables: unreferencedLocalVariables,
+      // HAI Issue #44, additive - see the limitations entry.
+      haiRuleContainers: haiRuleContainers,
+      // v2.0.14, schema 4 (parent spec 8.3/11.5). Neutral findings, not fault
+      // claims - see recommendedAiBehaviour and this section's own limitations
+      // note above.
+      hubVariables: {
+        noDecodedUsage: noDecodedUsage,
+        readersWithoutDecodedWriter: readersWithoutDecodedWriter,
+        writersWithoutDecodedReader: writersWithoutDecodedReader,
+        multipleWriters: multipleHubVarWriters,
+        directionUnknownUsage: directionUnknownHubVarUsage,
+        unresolvedReferences: unresolvedHubVarReferences,
+        webcoreDecodeIssues: webcoreVariableDecodeIssues,
+        // HAI #60: the hub's own list of variable users against the decode. null when the hub has no such
+        // list (firmware before 2.5.2.133). Counts and names only; neither side is complete.
+        hubListReconciliation: hubListReconciliation
+      }
+    },
     limitations: limitations,
     recommendedAiBehaviour: recommendedAiBehaviour,
     insightGuidance: GUIDE,
@@ -26317,37 +27010,6 @@ function buildExportPayload(ext, icons, failedFetches, migrationRatings) {
     }),
     edges: edges,
     ruleFlows: ruleFlows,
-    insights: {
-      contested: contested,
-      unreferencedDevices: unreferencedDevices,
-      inertApps: inertApps,
-      brokenRuleReferences: brokenRuleReferences,
-      // v2.2.1, additive. inactiveRulesStillCalled/disabledDevicesStillUsed are
-      // genuine silent failures; inactiveRules/unreferencedLocalVariables are
-      // context, almost always deliberate - see this section's limitations.
-      inactiveRulesStillCalled: inactiveRulesStillCalled,
-      rulesFlaggedBroken: rulesFlaggedBroken,
-      disabledDevicesStillUsed: disabledDevicesStillUsed,
-      inactiveRules: inactiveRules,
-      unreferencedLocalVariables: unreferencedLocalVariables,
-      // HAI Issue #44, additive - see the limitations entry.
-      haiRuleContainers: haiRuleContainers,
-      // v2.0.14, schema 4 (parent spec 8.3/11.5). Neutral findings, not fault
-      // claims - see recommendedAiBehaviour and this section's own limitations
-      // note above.
-      hubVariables: {
-        noDecodedUsage: noDecodedUsage,
-        readersWithoutDecodedWriter: readersWithoutDecodedWriter,
-        writersWithoutDecodedReader: writersWithoutDecodedReader,
-        multipleWriters: multipleHubVarWriters,
-        directionUnknownUsage: directionUnknownHubVarUsage,
-        unresolvedReferences: unresolvedHubVarReferences,
-        webcoreDecodeIssues: webcoreVariableDecodeIssues,
-        // HAI #60: the hub's own list of variable users against the decode. null when the hub has no such
-        // list (firmware before 2.5.2.133). Counts and names only; neither side is complete.
-        hubListReconciliation: hubListReconciliation
-      }
-    },
     migrationRatings: migrationRatings || null,
     externalSystemDeclarations: ext ? (ext.entries || []) : null,
     deviceIconOverrides: icons ? (icons.devices || [])
@@ -26464,6 +27126,8 @@ document.getElementById('releaseActivityClose').addEventListener('click', functi
   document.getElementById('releaseActivityBtn').focus();
 });
 document.getElementById('exportBtn').addEventListener('click', exportJSON);
+document.getElementById('exportCompactBtn').addEventListener('click', exportCompactForAi);
+document.getElementById('exportViewBtn').addEventListener('click', exportViewForAi);
 document.getElementById('pivotBtn').addEventListener('click', function () {
   bringToFront(pivotPanel);
   pivotOpen();
