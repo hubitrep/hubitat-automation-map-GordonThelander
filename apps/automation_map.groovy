@@ -26185,14 +26185,32 @@ function amScope(d, seeds) {
   const out = {};
   Object.keys(d).forEach(function (k) { if (skip.indexOf(k) < 0) out[k] = d[k]; });
   out.scope = {
-    seedApps: seeds.slice().sort(),
-    rule: 'the seed apps, their parent and child apps, every node one edge away, ' +
+    seeds: seeds.slice().sort(),
+    rule: 'the seeds, their parent and child apps, every node one edge away, ' +
       'Local Variables the seeds own, and the edges among them; rule flows ' +
-      'for every kept app; insights that name a kept id. A subset of the ' +
-      'hub: counts and absences say nothing about the rest of it.'
+      'for every kept app; the records of devices, apps and Local Variables ' +
+      'those rule flows name, without their own edges; insights that name a ' +
+      'kept id. A subset of the hub: counts and absences say nothing about ' +
+      'the rest of it.'
   };
+  // Records a kept rule flow names, so its ids come with names. Edges and insights
+  // still follow keep alone.
+  const named = Object.assign({}, keep);
+  (amGet(d, 'ruleFlows') || []).forEach(function (f) {
+    if (keep[amGet(f, 'appId')] !== true) return;
+    (amGet(f, 'steps') || []).forEach(function (st) {
+      (amGet(st, 'references') || []).concat(amGet(st, 'ruleTargets') || []).forEach(function (r) {
+        if (!amIsObj(r)) return;
+        if (amGet(r, 'id') !== null) named[r.id] = true;
+        (amGet(r, 'candidateIds') || []).forEach(function (c) { named[c] = true; });
+      });
+    });
+    (amGet(f, 'variableReferences') || []).forEach(function (vr) {
+      if (amIsObj(vr) && amGet(vr, 'localIdentity')) named[vr.localIdentity] = true;
+    });
+  });
   [['devices', 'id'], ['apps', 'id'], ['externalSystems', 'id'], ['hubVariables', 'id'], ['localVariables', 'identity']].forEach(function (p) {
-    out[p[0]] = (amGet(d, p[0]) || []).filter(function (r) { return keep[amGet(r, p[1])] === true; });
+    out[p[0]] = (amGet(d, p[0]) || []).filter(function (r) { return named[amGet(r, p[1])] === true; });
   });
   out.edges = (amGet(d, 'edges') || []).filter(function (e) { return keep[amGet(e, 'fromId')] === true && keep[amGet(e, 'toId')] === true; });
   out.ruleFlows = (amGet(d, 'ruleFlows') || []).filter(function (f) { return keep[amGet(f, 'appId')] === true; });
